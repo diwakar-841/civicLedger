@@ -20,10 +20,9 @@ function hasCoreConfig(): boolean {
   );
 }
 
-async function send(
-  templateId: string | undefined,
-  params: Record<string, string>,
-): Promise<void> {
+async function send(params: Record<string, string>): Promise<void> {
+  // One EmailJS template serves every email; the text comes from `message`.
+  const templateId = env.EMAILJS_OTP_TEMPLATE_ID;
   const to = params.email;
 
   if (!hasCoreConfig() || !templateId) {
@@ -71,7 +70,7 @@ export async function sendVerificationEmail(
 ): Promise<void> {
   const baseUrl = env.APP_BASE_URL ?? "http://localhost:5173";
   const link = `${baseUrl}/verify-email/${token}`;
-  await send(env.EMAILJS_LINK_TEMPLATE_ID, { email: to, link });
+  await send({ email: to, message: `Verify your email: ${link}` });
 }
 
 export async function sendPasswordResetEmail(
@@ -80,14 +79,13 @@ export async function sendPasswordResetEmail(
 ): Promise<void> {
   const baseUrl = env.APP_BASE_URL ?? "http://localhost:5173";
   const link = `${baseUrl}/reset-password/${token}`;
-  await send(env.EMAILJS_LINK_TEMPLATE_ID, { email: to, link });
+  await send({ email: to, message: `Reset your password: ${link}` });
 }
 
 export async function sendKycOtpEmail(to: string, otp: string): Promise<void> {
-  await send(env.EMAILJS_OTP_TEMPLATE_ID, {
+  await send({
     email: to,
-    passcode: otp,
-    time: "10 minutes",
+    message: `Your verification code is ${otp}. It expires in 10 minutes.`,
   });
 }
 
@@ -96,11 +94,10 @@ export async function sendRegistrationOtpEmail(
   name: string,
   otp: string,
 ): Promise<void> {
-  await send(env.EMAILJS_OTP_TEMPLATE_ID, {
+  await send({
     email: to,
-    passcode: otp,
-    time: "10 minutes",
     name,
+    message: `Your verification code is ${otp}. It expires in 10 minutes.`,
   });
 }
 
@@ -109,5 +106,9 @@ export async function sendRegistrationLinkEmail(
   name: string,
   link: string,
 ): Promise<void> {
-  await send(env.EMAILJS_LINK_TEMPLATE_ID, { email: to, link, name });
+  await send({
+    email: to,
+    name,
+    message: `Complete your registration: ${link}`,
+  });
 }
