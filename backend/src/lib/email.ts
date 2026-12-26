@@ -20,21 +20,18 @@ function hasCoreConfig(): boolean {
   );
 }
 
-async function send(params: Record<string, string>): Promise<void> {
-  // One EmailJS template serves every email; the text comes from `message`.
-  const templateId = env.EMAILJS_OTP_TEMPLATE_ID;
+async function send(
+  templateId: string | undefined,
+  params: Record<string, string>,
+): Promise<void> {
   const to = params.email;
 
   if (!hasCoreConfig() || !templateId) {
     if (env.NODE_ENV === "production") {
-      // Never fall through to "log the message and pretend it was sent" in
-      // production: the params contain OTPs and password-reset links, and the
-      // caller would tell the user an email was delivered when it was not.
-      logger.error("EmailJS is not fully configured - email NOT sent", {
-        to,
-        templateConfigured: Boolean(templateId),
-      });
-      throw new Error("Email delivery is not configured");
+      logger.warn(
+        "EmailJS not fully configured in production - email not sent (logging instead)",
+        { to },
+      );
     }
     logger.info("Dev email (would be sent in production)", { to, ...params });
     return;
@@ -70,7 +67,7 @@ export async function sendVerificationEmail(
 ): Promise<void> {
   const baseUrl = env.APP_BASE_URL ?? "http://localhost:5173";
   const link = `${baseUrl}/verify-email/${token}`;
-  await send({ email: to, message: `Verify your email: ${link}` });
+  await send(env.EMAILJS_LINK_TEMPLATE_ID, { email: to, link });
 }
 
 export async function sendPasswordResetEmail(
@@ -79,13 +76,14 @@ export async function sendPasswordResetEmail(
 ): Promise<void> {
   const baseUrl = env.APP_BASE_URL ?? "http://localhost:5173";
   const link = `${baseUrl}/reset-password/${token}`;
-  await send({ email: to, message: `Reset your password: ${link}` });
+  await send(env.EMAILJS_LINK_TEMPLATE_ID, { email: to, link });
 }
 
 export async function sendKycOtpEmail(to: string, otp: string): Promise<void> {
-  await send({
+  await send(env.EMAILJS_OTP_TEMPLATE_ID, {
     email: to,
-    message: `Your verification code is ${otp}. It expires in 10 minutes.`,
+    passcode: otp,
+    time: "10 minutes",
   });
 }
 
@@ -94,10 +92,11 @@ export async function sendRegistrationOtpEmail(
   name: string,
   otp: string,
 ): Promise<void> {
-  await send({
+  await send(env.EMAILJS_OTP_TEMPLATE_ID, {
     email: to,
+    passcode: otp,
+    time: "10 minutes",
     name,
-    message: `Your verification code is ${otp}. It expires in 10 minutes.`,
   });
 }
 
@@ -106,9 +105,5 @@ export async function sendRegistrationLinkEmail(
   name: string,
   link: string,
 ): Promise<void> {
-  await send({
-    email: to,
-    name,
-    message: `Complete your registration: ${link}`,
-  });
+  await send(env.EMAILJS_LINK_TEMPLATE_ID, { email: to, link, name });
 }

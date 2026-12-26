@@ -15,7 +15,6 @@ import {
 import { recordAudit } from "../lib/audit";
 import { logger } from "../lib/logger";
 import { setElectionOpen } from "../services/blockchain.service";
-import { hasOtherActiveElection } from "../services/election.service";
 import { notificationService } from "../services/notification.service";
 import { ADMIN_DECISION_WINDOW_MS } from "../lib/electionTiming";
 
@@ -52,6 +51,17 @@ async function countAcceptedNominations(electionId: string): Promise<number> {
 
 async function countPendingNominations(electionId: string): Promise<number> {
   const now = new Date();
+  const [{ total }] = await db
+    .select({ total: count() })
+    .from(candidateRequests)
+    .where(
+      and(
+        eq(candidateRequests.electionId, electionId),
+        eq(candidateRequests.status, "pending"),
+
+        isNotNull(candidateRequests.expiresAt),
+      ),
+    );
 
   const pending = await db
     .select({ expiresAt: candidateRequests.expiresAt })
@@ -90,12 +100,7 @@ async function notifyAllAdmins(
 }
 
 export function startElectionScheduler() {
-  // The 10s tick awaits several blockchain transactions; a slow run used to
-  // overlap the next tick and both could activate/close the same election.
-  let lifecycleRunning = false;
   cron.schedule("*/10 * * * * *", async () => {
-    if (lifecycleRunning) return;
-    lifecycleRunning = true;
     try {
       const now = new Date();
 
@@ -134,18 +139,6 @@ export function startElectionScheduler() {
             electionId: election.id,
             accepted,
           });
-          continue;
-        }
-
-        if (await hasOtherActiveElection(election.id)) {
-          // The contract only supports one active election at a time
-          // (single global votingOpen flag + shared candidate registry).
-          // Leave this one in "draft" — it'll be picked up again next
-          // cycle once the other election closes.
-          logger.warn(
-            "Skipping activation — another election is already active on-chain",
-            { electionId: election.id },
-          );
           continue;
         }
 
@@ -250,8 +243,6 @@ export function startElectionScheduler() {
       }
     } catch (err) {
       logger.error("Election scheduler error", { error: String(err) });
-    } finally {
-      lifecycleRunning = false;
     }
   });
 

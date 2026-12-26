@@ -7,7 +7,6 @@ import { getNominationStatus } from "../services/nominationStatus.service";
 import {
   setLiveResults,
   setResultsReleaseAt,
-  hasOtherActiveElection,
 } from "../services/election.service";
 import { recordAudit } from "../lib/audit";
 import { logger } from "../lib/logger";
@@ -161,7 +160,7 @@ router.get("/draft", async (req: Request, res: Response) => {
 
     res.json(enriched);
   } catch (error) {
-    logger.error("[admin] Error fetching draft elections:", { error: String(error) });
+    console.error("[admin] Error fetching draft elections:", error);
     res.status(500).json({ error: "Failed to fetch draft elections" });
   }
 });
@@ -176,7 +175,7 @@ router.get(
       if (error?.statusCode === 404 || error?.name === "NotFoundError") {
         return res.status(404).json({ error: "Election not found" });
       }
-      logger.error("[admin] Error loading nomination status:", { error: String(error) });
+      console.error("[admin] Error loading nomination status:", error);
       res.status(500).json({ error: "Failed to load nomination status" });
     }
   },
@@ -227,7 +226,7 @@ router.get("/:electionId/status", async (req: Request, res: Response) => {
     if (error?.statusCode === 404 || error?.name === "NotFoundError") {
       return res.status(404).json({ error: "Election not found" });
     }
-    logger.error("[admin] Error loading election status:", { error: String(error) });
+    console.error("[admin] Error loading election status:", error);
     res.status(500).json({ error: "Failed to load election status" });
   }
 });
@@ -365,7 +364,7 @@ const extendAllowanceHandler = async (req: Request, res: Response) => {
       extendedFor: noResponseIds.length,
     });
   } catch (error) {
-    logger.error("[admin] Error extending allowance:", { error: String(error) });
+    console.error("[admin] Error extending allowance:", error);
     res.status(500).json({ error: "Failed to extend the allowance period" });
   }
 };
@@ -477,18 +476,15 @@ router.post(
       const startsNow =
         startTime.getTime() <= now.getTime() + START_TIME_GRACE_MS;
 
-      // The contract has one global "voting open" flag and one shared
-      // candidate list, so only one election can be live at a time. The
-      // scheduler and scheduleElection() both enforce this; this endpoint did
-      // not, so an admin could activate a second election while another was
-      // running - and the first one closing would then switch voting off on
-      // chain underneath the second.
-      if (startsNow && (await hasOtherActiveElection(electionId))) {
-        return res.status(409).json({
-          error:
-            "Another election is currently active. Only one election can be open for voting at a time - wait for it to close, or schedule this one to start after it ends.",
-        });
-      }
+      await db
+        .update(candidateRequests)
+        .set({ status: "expired", updatedAt: now })
+        .where(
+          and(
+            eq(candidateRequests.electionId, electionId),
+            eq(candidateRequests.status, "pending"),
+          ),
+        );
 
       try {
         const { setElectionOpen } =
@@ -509,20 +505,6 @@ router.post(
               "Could not open voting on-chain. Please try again in a moment.",
           });
       }
-
-      // Only now that opening voting succeeded is it safe to expire the
-      // remaining pending nominations (previously done BEFORE the on-chain
-      // call, so a failed call left the election in draft with every pending
-      // nomination already destroyed).
-      await db
-        .update(candidateRequests)
-        .set({ status: "expired", updatedAt: now })
-        .where(
-          and(
-            eq(candidateRequests.electionId, electionId),
-            eq(candidateRequests.status, "pending"),
-          ),
-        );
 
       const [updated] = await db
         .update(elections)
@@ -549,12 +531,6 @@ router.post(
         startsNow
           ? `Voting is now open for "${election.title}".`
           : `Voting is scheduled for "${election.title}" at ${startTime.toLocaleString()}.`,
-        {
-          type: startsNow ? "votingOpen" : "votingScheduled",
-          heading: startsNow
-            ? `Voting is open — ${election.title}`
-            : `Voting scheduled — ${election.title}`,
-        },
       );
 
       const withResults =
@@ -568,7 +544,7 @@ router.post(
 
       res.json({ success: true, election: { ...updated, ...withResults } });
     } catch (error) {
-      logger.error("[admin] Error starting voting:", { error: String(error) });
+      console.error("[admin] Error starting voting:", error);
       res.status(500).json({ error: "Failed to start voting" });
     }
   },
@@ -630,7 +606,7 @@ router.post(
       if (error?.statusCode) {
         return res.status(error.statusCode).json({ error: error.message });
       }
-      logger.error("[admin] Error updating results settings:", { error: String(error) });
+      console.error("[admin] Error updating results settings:", error);
       res.status(500).json({ error: "Failed to update results settings" });
     }
   },
@@ -710,7 +686,7 @@ router.post(
         remindersRemaining: 0,
       });
     } catch (error) {
-      logger.error("[admin] Error sending nomination reminders:", { error: String(error) });
+      console.error("[admin] Error sending nomination reminders:", error);
       res.status(500).json({ error: "Failed to send reminders" });
     }
   },
@@ -786,10 +762,6 @@ const cancelElectionHandler = async (req: Request, res: Response) => {
       electionId,
       election.title,
       `"${election.title}" has been cancelled by the administrator. No voting will take place.`,
-      {
-        type: "electionCancelled",
-        heading: `Election cancelled — ${election.title}`,
-      },
     );
 
     res.json({
@@ -798,7 +770,7 @@ const cancelElectionHandler = async (req: Request, res: Response) => {
       status: "cancelled",
     });
   } catch (error) {
-    logger.error("[admin] Error cancelling election:", { error: String(error) });
+    console.error("[admin] Error cancelling election:", error);
     res.status(500).json({ error: "Failed to cancel the election" });
   }
 };
@@ -895,7 +867,7 @@ router.post(
         earliestVotingStart: earliestVotingStart(nominationDeadline),
       });
     } catch (error) {
-      logger.error("[admin] Error setting nomination deadline:", { error: String(error) });
+      console.error("[admin] Error setting nomination deadline:", error);
       res.status(500).json({ error: "Failed to set nomination deadline" });
     }
   },

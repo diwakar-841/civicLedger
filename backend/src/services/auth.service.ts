@@ -8,28 +8,19 @@ import {
   BadRequestError,
   NotFoundError,
   UnauthorizedError,
-  LockedError,
 } from "../lib/errors";
-import {
-  assertNotLockedOut,
-  recordFailure,
-  recordSuccess,
-} from "../lib/attemptLimiter";
 import {
   sendPasswordResetEmail,
   sendRegistrationOtpEmail,
   sendVerificationEmail,
 } from "../lib/email";
-import { createSession, revokeAllUserSessions } from "./session.service";
+import { createSession } from "./session.service";
 import { recordAudit } from "../lib/audit";
 import { logger } from "../lib/logger";
 
 function generateOtp(): string {
   return String(crypto.randomInt(100000, 1000000));
 }
-
-const MAX_LOGIN_FAILURES = 5;
-const LOGIN_LOCK_MS = 15 * 60 * 1000;
 
 const DUMMY_PASSWORD_HASH =
   "$2a$12$CwTycUXWue0Thq9StjUM0uJ8i8u5FIRcaQCX9SZY0v7Y9lqQ.QW8u";
@@ -51,7 +42,6 @@ function mapUser(user: typeof users.$inferSelect) {
     phoneVerified: user.phoneVerified,
     isTwoFactorEnabled: user.isTwoFactorEnabled,
     isBiometricRegistered: user.isBiometricRegistered,
-    hasVotingPin: Boolean(user.votingPinHash ?? user.pinHash),
     phone: user.phone,
     dob: user.dob,
     bio: user.bio,
@@ -184,7 +174,7 @@ export async function setRegistrationPassword(
 ): Promise<{ voterId: string }> {
   let payload: { userId: string; purpose: string };
   try {
-    payload = jwt.verify(setPasswordToken, env.JWT_SECRET, { algorithms: ["HS256"] }) as typeof payload;
+    payload = jwt.verify(setPasswordToken, env.JWT_SECRET) as typeof payload;
   } catch {
     throw new UnauthorizedError(
       "Link has expired — please restart registration or request a new email",
@@ -232,52 +222,13 @@ export async function loginUser(
     where: eq(users.email, email.toLowerCase().trim()),
   });
 
-  // Always run bcrypt (even for unknown emails / locked accounts) so response
-  // timing does not reveal whether the account exists or is locked.
   const passwordOk = await bcrypt.compare(
     password,
     user?.passwordHash ?? DUMMY_PASSWORD_HASH,
   );
 
-  if (!user) throw new UnauthorizedError("Invalid email or password");
-
-  // The users table has had failed_login_attempts / locked_until columns, but
-  // nothing ever read or wrote them, so passwords could be guessed without
-  // limit beyond the per-IP rate limiter.
-  if (user.lockedUntil && user.lockedUntil > new Date()) {
-    throw new LockedError(
-      "Too many failed sign-in attempts. Please try again later or reset your password.",
-    );
-  }
-
-  if (!passwordOk) {
-    const attempts = (user.failedLoginAttempts ?? 0) + 1;
-    const lock = attempts >= MAX_LOGIN_FAILURES;
-    await db
-      .update(users)
-      .set({
-        failedLoginAttempts: lock ? 0 : attempts,
-        lockedUntil: lock ? new Date(Date.now() + LOGIN_LOCK_MS) : null,
-      })
-      .where(eq(users.id, user.id));
-    if (lock) {
-      recordAudit(
-        user.id,
-        "LOGIN_LOCKED",
-        { minutes: LOGIN_LOCK_MS / 60_000 },
-        undefined,
-        ipAddress,
-      ).catch(() => {});
-    }
+  if (!user || !passwordOk)
     throw new UnauthorizedError("Invalid email or password");
-  }
-
-  if (user.failedLoginAttempts > 0 || user.lockedUntil) {
-    await db
-      .update(users)
-      .set({ failedLoginAttempts: 0, lockedUntil: null })
-      .where(eq(users.id, user.id));
-  }
 
   if (!user.isVerified && (!user.emailVerified || !user.passwordSetAt)) {
     throw new UnauthorizedError(
@@ -341,7 +292,7 @@ export async function loginWithPin(
 }> {
   let payload: { userId: string; purpose: string };
   try {
-    payload = jwt.verify(loginToken, env.JWT_SECRET, { algorithms: ["HS256"] }) as typeof payload;
+    payload = jwt.verify(loginToken, env.JWT_SECRET) as typeof payload;
   } catch {
     throw new UnauthorizedError("Login session expired — please sign in again");
   }
@@ -359,14 +310,8 @@ export async function loginWithPin(
     );
   }
 
-  const pinKey = `login-pin:${user.id}`;
-  assertNotLockedOut(pinKey);
   const pinOk = await bcrypt.compare(pin.trim(), user.loginPinHash);
-  if (!pinOk) {
-    recordFailure(pinKey);
-    throw new UnauthorizedError("Incorrect PIN — please try again");
-  }
-  recordSuccess(pinKey);
+  if (!pinOk) throw new UnauthorizedError("Incorrect PIN — please try again");
 
   const { rawToken } = await createSession({
     userId: user.id,
@@ -428,7 +373,7 @@ export async function login2fa(
 ) {
   let payload: { userId: string; purpose: string };
   try {
-    payload = jwt.verify(challengeToken, env.JWT_SECRET, { algorithms: ["HS256"] }) as any;
+    payload = jwt.verify(challengeToken, env.JWT_SECRET) as any;
   } catch {
     throw new UnauthorizedError("Challenge token expired or invalid");
   }
@@ -445,35 +390,27 @@ export async function login2fa(
   const { decryptSecret, verifyTotpCode, verifyRecoveryCode } =
     await import("./totp.service");
 
-  const twoFaKey = `login-2fa:${user.id}`;
-  assertNotLockedOut(twoFaKey);
-
   const isRecovery = code.includes("-");
   if (isRecovery) {
     if (!user.twoFactorRecoveryCodesHash)
       throw new UnauthorizedError("No recovery codes configured");
-    const codesHash: string[] = user.twoFactorRecoveryCodesHash as any;
+    const codesHash: string[] = JSON.parse(
+      user.twoFactorRecoveryCodesHash as any,
+    );
 
     const { valid, remaining } = verifyRecoveryCode(code.trim(), codesHash);
-    if (!valid) {
-      recordFailure(twoFaKey);
-      throw new UnauthorizedError("Invalid recovery code");
-    }
+    if (!valid) throw new UnauthorizedError("Invalid recovery code");
 
     await db
       .update(users)
-      .set({ twoFactorRecoveryCodesHash: remaining as any })
+      .set({ twoFactorRecoveryCodesHash: JSON.stringify(remaining) as any })
       .where(eq(users.id, user.id));
   } else {
     const secret = decryptSecret(user.twoFactorSecretEncrypted);
 
     const valid = await verifyTotpCode(secret, code.trim());
-    if (!valid) {
-      recordFailure(twoFaKey);
-      throw new UnauthorizedError("Invalid authentication code");
-    }
+    if (!valid) throw new UnauthorizedError("Invalid authentication code");
   }
-  recordSuccess(twoFaKey);
 
   recordAudit(user.id, "2FA_VERIFIED", undefined, undefined, ipAddress).catch(
     () => {},
@@ -488,30 +425,12 @@ export async function login2fa(
     return { biometricLoginRequired: true as const, loginToken };
   }
 
-  if (!user.isVerified) {
-    const kycToken = jwt.sign(
-      { userId: user.id, purpose: "kyc-1" },
-      env.JWT_SECRET,
-      { expiresIn: "10m" },
-    );
-    return { kycRequired: true as const, kycToken };
-  }
-
-  // 2FA passed, no biometric step required, and the account is already
-  // verified — this must actually complete the login (previously this
-  // branch was missing entirely, so any verified user with 2FA enabled but
-  // no biometric registered could never finish signing in).
-  const { rawToken } = await createSession({
-    userId: user.id,
-    userAgent,
-    ipAddress,
-  });
-  const accessToken = jwt.sign(
-    { userId: user.id, role: user.role },
+  const kycToken = jwt.sign(
+    { userId: user.id, purpose: "kyc-1" },
     env.JWT_SECRET,
-    { expiresIn: "15m" },
+    { expiresIn: "10m" },
   );
-  return { accessToken, user: mapUser(user), rawToken };
+  return { kycRequired: true as const, kycToken };
 }
 
 export async function getCurrentUser(userId: string) {
@@ -578,15 +497,8 @@ export async function resetPassword(
       passwordHash,
       passwordResetTokenHash: null,
       passwordResetExpiresAt: null,
-      failedLoginAttempts: 0,
-      lockedUntil: null,
     })
     .where(eq(users.id, user.id));
-
-  // A password reset is exactly the moment an attacker's still-valid
-  // session (if there is one) should be killed — otherwise resetting the
-  // password does nothing to remove access someone else already has.
-  await revokeAllUserSessions(user.id);
 
   recordAudit(user.id, "PASSWORD_RESET", undefined, undefined, ipAddress).catch(
     () => {},
@@ -636,13 +548,9 @@ export async function verifyRegistrationOtp(email: string, otp: string) {
       "Email verification code has expired — request a new one",
     );
   }
-  const otpKey = `reg-email-otp:${user.id}`;
-  assertNotLockedOut(otpKey);
   if (!(await bcrypt.compare(otp.trim(), user.emailVerificationOtpHash))) {
-    recordFailure(otpKey);
     throw new BadRequestError("Incorrect email verification code");
   }
-  recordSuccess(otpKey);
 
   return completeEmailVerification(user);
 }
@@ -771,11 +679,8 @@ export async function verifyAdminStepUp(
   const user = await db.query.users.findFirst({ where: eq(users.id, userId) });
   if (!user) throw new NotFoundError("User not found");
 
-  const stepUpKey = `admin-step-up:${user.id}`;
-  assertNotLockedOut(stepUpKey);
   const passwordOk = await bcrypt.compare(password, user.passwordHash);
   if (!passwordOk) {
-    recordFailure(stepUpKey);
     recordAudit(
       user.id,
       "ADMIN_STEP_UP_FAILED",
@@ -796,7 +701,6 @@ export async function verifyAdminStepUp(
   const secret = decryptSecret(user.twoFactorSecretEncrypted);
   const codeOk = await verifyTotpCode(secret, code.trim());
   if (!codeOk) {
-    recordFailure(stepUpKey);
     recordAudit(
       user.id,
       "ADMIN_STEP_UP_FAILED",
@@ -807,7 +711,6 @@ export async function verifyAdminStepUp(
     throw new UnauthorizedError("Invalid authentication code");
   }
 
-  recordSuccess(stepUpKey);
   recordAudit(
     user.id,
     "ADMIN_STEP_UP_VERIFIED",
@@ -830,11 +733,8 @@ export async function verifySessionLoginPin(
     );
   }
 
-  const sessionPinKey = `session-pin:${userId}`;
-  assertNotLockedOut(sessionPinKey);
   const ok = await bcrypt.compare(pin.trim(), user.loginPinHash);
   if (!ok) {
-    recordFailure(sessionPinKey);
     recordAudit(
       userId,
       "ADMIN_PIN_STEPUP_FAILED",
@@ -845,7 +745,6 @@ export async function verifySessionLoginPin(
     throw new UnauthorizedError("Incorrect PIN — please try again");
   }
 
-  recordSuccess(sessionPinKey);
   recordAudit(userId, "ADMIN_PIN_STEPUP_OK", {}, undefined, undefined).catch(
     () => {},
   );

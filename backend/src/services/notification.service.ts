@@ -1,4 +1,4 @@
-import { db, elections, groupMembers, users } from "@voting/database";
+import { db } from "@voting/database";
 import {
   notifications,
   notificationSettings,
@@ -77,45 +77,23 @@ export const notificationService = {
       );
   },
 
-  // Notifies everyone *eligible* to have taken part in this election — not
-  // just people who actually voted. The old version only queried
-  // votes_cache, so non-voters (often the majority, and exactly the people
-  // most likely to want a nudge that results are out) never got notified.
   async notifyElectionParticipants(
     electionId: string,
     title: string,
     message: string,
-    // Defaults keep the original "results announced" behaviour. Callers that
-    // announce something else (voting opened, election cancelled, ...) must
-    // pass their own type/heading, otherwise the in-app notification is titled
-    // "Results announced" and links to the results page.
-    opts: { type?: string; heading?: string } = {},
   ) {
-    const election = await db.query.elections.findFirst({
-      where: eq(elections.id, electionId),
-    });
-    if (!election) return;
-
-    let recipientIds: string[];
-    if (election.electionType === "group" && election.groupId) {
-      const members = await db
-        .select({ userId: groupMembers.userId })
-        .from(groupMembers)
-        .where(eq(groupMembers.groupId, election.groupId));
-      recipientIds = members.map((m) => m.userId);
-    } else {
-      const voters = await db
-        .select({ id: users.id })
-        .from(users)
-        .where(eq(users.isVerified, true));
-      recipientIds = voters.map((v) => v.id);
-    }
-
-    for (const userId of recipientIds) {
+    const participants = await db.execute(sql`
+      SELECT DISTINCT voter_user_id
+      FROM votes_cache
+      WHERE election_id = ${electionId}
+        AND voter_user_id IS NOT NULL
+    `);
+    const rows = (participants as any).rows ?? participants;
+    for (const participant of rows as Array<{ voter_user_id: string }>) {
       await this.createNotification(
-        userId,
-        opts.type ?? "resultsAnnounced",
-        opts.heading ?? `Results announced — ${title}`,
+        participant.voter_user_id,
+        "resultsAnnounced",
+        `Results announced — ${title}`,
         message,
         electionId,
         { electionId },
@@ -156,21 +134,9 @@ export const notificationService = {
     userId: string,
     settings: { candidateNominationEmails?: boolean; reminderEmails?: boolean },
   ) {
-    // The settings row is created lazily by getOrCreateSettings(). Updating a
-    // user who never opened the settings page matched zero rows, so the API
-    // answered { success: true } while saving nothing.
-    await this.getOrCreateSettings(userId);
-
-    const patch: { candidateNominationEmails?: boolean; reminderEmails?: boolean } =
-      {};
-    if (typeof settings.candidateNominationEmails === "boolean")
-      patch.candidateNominationEmails = settings.candidateNominationEmails;
-    if (typeof settings.reminderEmails === "boolean")
-      patch.reminderEmails = settings.reminderEmails;
-
     await db
       .update(notificationSettings)
-      .set({ ...patch, updatedAt: new Date() })
+      .set({ ...settings, updatedAt: new Date() })
       .where(eq(notificationSettings.userId, userId));
   },
 };

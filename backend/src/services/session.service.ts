@@ -110,8 +110,8 @@ export async function revokeSessionByToken(rawToken: string): Promise<boolean> {
 }
 
 export async function revokeSessionById(
-  userId: string,
   sessionId: string,
+  userId: string,
 ): Promise<boolean> {
   const session = await db.query.sessions.findFirst({
     where: eq(sessions.id, sessionId),

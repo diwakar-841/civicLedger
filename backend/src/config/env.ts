@@ -48,6 +48,7 @@ const envSchema = z
 
     EMAILJS_SERVICE_ID: z.string().optional(),
     EMAILJS_OTP_TEMPLATE_ID: z.string().optional(),
+    EMAILJS_LINK_TEMPLATE_ID: z.string().optional(),
     EMAILJS_PUBLIC_KEY: z.string().optional(),
     EMAILJS_PRIVATE_KEY: z.string().optional(),
     APP_BASE_URL: z.string().url().optional(),

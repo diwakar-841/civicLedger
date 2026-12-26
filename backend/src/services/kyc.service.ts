@@ -10,12 +10,6 @@ import { recordAudit } from "../lib/audit";
 import { logger } from "../lib/logger";
 import { createSession } from "./session.service";
 import { toVoterId } from "./auth.service";
-import { isValidAadhaar, hashAadhaar } from "./aadhaar.service";
-import {
-  assertNotLockedOut,
-  recordFailure,
-  recordSuccess,
-} from "../lib/attemptLimiter";
 
 function generateOtp(): string {
   return String(crypto.randomInt(100000, 1000000));
@@ -27,15 +21,9 @@ function normalizeDob(raw: string): string {
   if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
   const dmY = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
   if (dmY) return `${dmY[3]}-${dmY[2]}-${dmY[1]}`;
+  const mdY = trimmed.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (mdY) return `${mdY[3]}-${mdY[1]}-${mdY[2]}`;
   return trimmed;
-}
-
-// The OTP is echoed back to the client ONLY outside production, and only when
-// SMS delivery did not happen (dev without Twilio). In production a failed SMS
-// send (which an attacker can trigger with a number Twilio rejects) used to
-// hand the OTP straight back in the API response, bypassing phone ownership.
-function otpForClient(delivered: boolean, otp: string): string | undefined {
-  return !delivered && env.NODE_ENV !== "production" ? otp : undefined;
 }
 
 function normalizePhone(raw: string): string {
@@ -43,16 +31,15 @@ function normalizePhone(raw: string): string {
   return digits.length === 10 ? `+91${digits}` : raw.trim();
 }
 
-// ─── Step 1: verify DOB + Aadhaar + unique phone, send OTP ────────────────────
+// ─── Step 1: verify DOB + unique phone, send OTP ──────────────────────────────
 export async function verifyIdentity(
   kycToken: string,
   phone: string,
   dob: string,
-  aadhaar: string,
 ) {
   let payload: { userId: string; purpose: string };
   try {
-    payload = jwt.verify(kycToken, env.JWT_SECRET, { algorithms: ["HS256"] }) as {
+    payload = jwt.verify(kycToken, env.JWT_SECRET) as {
       userId: string;
       purpose: string;
     };
@@ -66,33 +53,12 @@ export async function verifyIdentity(
     where: eq(users.id, payload.userId),
   });
   if (!user) throw new UnauthorizedError("User not found");
-  if (user.isVerified) {
-    // A leftover kyc-1 token must not let an already-verified account swap
-    // its phone / Aadhaar hash and drop phoneVerified.
-    throw new BadRequestError("This account is already verified");
-  }
 
   const normalizedInputDob = normalizeDob(dob);
   const normalizedStoredDob = normalizeDob(user.dob ?? "");
   if (normalizedInputDob !== normalizedStoredDob) {
     throw new BadRequestError(
       "Date of birth does not match the registration details",
-    );
-  }
-
-  const normalizedAadhaar = aadhaar.replace(/\D/g, "");
-  if (!isValidAadhaar(normalizedAadhaar)) {
-    throw new BadRequestError(
-      "Please enter a valid 12-digit Aadhaar number",
-    );
-  }
-  const aadhaarHash = hashAadhaar(normalizedAadhaar);
-  const existingAadhaar = await db.query.users.findFirst({
-    where: eq(users.aadhaarHash, aadhaarHash),
-  });
-  if (existingAadhaar && existingAadhaar.id !== user.id) {
-    throw new BadRequestError(
-      "This Aadhaar number is already linked to another account — each person may register only once",
     );
   }
 
@@ -110,28 +76,15 @@ export async function verifyIdentity(
   const otpHash = await bcrypt.hash(otp, 8);
   const otpExpiry = new Date(Date.now() + 10 * 60 * 1000);
 
-  try {
-    await db
-      .update(users)
-      .set({
-        phone: normalizedPhone,
-        phoneVerified: false,
-        aadhaarHash,
-        phoneVerificationOtpHash: otpHash,
-        phoneVerificationOtpExpiresAt: otpExpiry,
-      })
-      .where(eq(users.id, user.id));
-  } catch (err: any) {
-    // 23505 = unique_violation — catches the rare race where two requests
-    // pass the "already linked" check above for the same Aadhaar number at
-    // the same time. The DB's unique index on aadhaar_hash is the backstop.
-    if (err?.code === "23505") {
-      throw new BadRequestError(
-        "This Aadhaar number is already linked to another account — each person may register only once",
-      );
-    }
-    throw err;
-  }
+  await db
+    .update(users)
+    .set({
+      phone: normalizedPhone,
+      phoneVerified: false,
+      phoneVerificationOtpHash: otpHash,
+      phoneVerificationOtpExpiresAt: otpExpiry,
+    })
+    .where(eq(users.id, user.id));
 
   let delivered = true;
   try {
@@ -156,7 +109,7 @@ export async function verifyIdentity(
   );
   recordAudit(user.id, "PHONE_VERIFICATION_INITIATED").catch(() => {});
 
-  const devOtp = otpForClient(delivered, otp);
+  const devOtp = !delivered ? otp : undefined;
 
   return { kycToken: kycToken2, devOtp };
 }
@@ -164,7 +117,7 @@ export async function verifyIdentity(
 export async function verifyOtp(kycToken: string, otp: string) {
   let payload: { userId: string; purpose: string };
   try {
-    payload = jwt.verify(kycToken, env.JWT_SECRET, { algorithms: ["HS256"] }) as {
+    payload = jwt.verify(kycToken, env.JWT_SECRET) as {
       userId: string;
       purpose: string;
     };
@@ -190,14 +143,8 @@ export async function verifyOtp(kycToken: string, otp: string) {
     );
   }
 
-  const otpKey = `kyc-phone-otp:${user.id}`;
-  assertNotLockedOut(otpKey);
   const otpOk = await bcrypt.compare(otp.trim(), user.phoneVerificationOtpHash);
-  if (!otpOk) {
-    recordFailure(otpKey);
-    throw new BadRequestError("Incorrect verification code");
-  }
-  recordSuccess(otpKey);
+  if (!otpOk) throw new BadRequestError("Incorrect verification code");
 
   await db
     .update(users)
@@ -223,7 +170,6 @@ export async function verifyOtp(kycToken: string, otp: string) {
 
   return {
     accessToken,
-    rawToken,
     user: {
       id: user.id,
       fullName: user.fullName,
@@ -236,7 +182,6 @@ export async function verifyOtp(kycToken: string, otp: string) {
       phoneVerified: true,
       isTwoFactorEnabled: user.isTwoFactorEnabled,
       isBiometricRegistered: user.isBiometricRegistered,
-      hasVotingPin: Boolean(user.votingPinHash ?? user.pinHash),
       phone: user.phone,
       dob: user.dob,
     },
@@ -246,7 +191,7 @@ export async function verifyOtp(kycToken: string, otp: string) {
 export async function resendKycOtp(kycToken: string) {
   let payload: { userId: string; purpose: string };
   try {
-    payload = jwt.verify(kycToken, env.JWT_SECRET, { algorithms: ["HS256"] }) as {
+    payload = jwt.verify(kycToken, env.JWT_SECRET) as {
       userId: string;
       purpose: string;
     };
@@ -292,7 +237,7 @@ export async function resendKycOtp(kycToken: string) {
     logger.info(`[Phone OTP resend — dev] Code for ${user.phone}: ${otp}`);
   }
 
-  const devOtp = otpForClient(delivered, otp);
+  const devOtp = !delivered ? otp : undefined;
 
   return { devOtp };
 }

@@ -42,9 +42,7 @@ function passesVerhoeffChecksum(num: string): boolean {
  */
 
 export function isValidAadhaar(aadhaar: string): boolean {
-  if (!/^\d{12}$/.test(aadhaar)) return false;
-  if (aadhaar[0] === "0" || aadhaar[0] === "1") return false;
-  return passesVerhoeffChecksum(aadhaar);
+  return /^\d{12}$/.test(aadhaar);
 }
 
 export function hashAadhaar(aadhaarNumber: string): string {

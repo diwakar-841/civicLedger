@@ -8,7 +8,6 @@ import {
 import {
   getRegistrationOptions,
   completeRegistration,
-  createBiometricSetupToken,
   getLoginAuthenticationOptions,
   verifyLoginBiometric,
   getAuthenticationOptions,
@@ -26,8 +25,8 @@ export async function verifyIdentityHandler(
   next: NextFunction,
 ) {
   try {
-    const { kycToken, phone, dob, aadhaar } = req.body;
-    const result = await verifyIdentity(kycToken, phone, dob, aadhaar);
+    const { kycToken, phone, dob } = req.body;
+    const result = await verifyIdentity(kycToken, phone, dob);
     res.json(result);
   } catch (err) {
     next(err);
@@ -41,10 +40,7 @@ export async function verifyOtpHandler(
 ) {
   try {
     const { kycToken, otp } = req.body;
-    const { rawToken, ...result } = await verifyOtp(kycToken, otp);
-    // verifyOtp() creates a session but its refresh token used to be thrown
-    // away, leaving the freshly verified user with no refresh cookie.
-    setRefreshCookie(res, rawToken);
+    const result = await verifyOtp(kycToken, otp);
     res.json(result);
   } catch (err) {
     next(err);
@@ -74,19 +70,6 @@ export async function biometricRegisterOptionsHandler(
     const { setupToken } = req.body;
     const options = await getRegistrationOptions(setupToken);
     res.json(options);
-  } catch (err) {
-    next(err);
-  }
-}
-
-export async function biometricSetupTokenHandler(
-  req: AuthedRequest,
-  res: Response,
-  next: NextFunction,
-) {
-  try {
-    const setupToken = createBiometricSetupToken(req.user!.userId);
-    res.json({ setupToken });
   } catch (err) {
     next(err);
   }

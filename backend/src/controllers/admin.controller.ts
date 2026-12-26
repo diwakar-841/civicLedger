@@ -3,7 +3,6 @@ import { AuthedRequest } from "../middlewares/auth.middleware";
 import { db, auditLog } from "@voting/database";
 import { desc, eq, and, count, SQL } from "drizzle-orm";
 import { computeHash } from "../lib/audit";
-import { csvRow } from "../lib/csv";
 
 export async function getAuditLog(
   req: AuthedRequest,
@@ -121,22 +120,18 @@ export async function exportAuditLogCsv(
     );
 
     const header = "id,actor,action,metadata,txHash,ipAddress,createdAt,hash\n";
-    // csvRow() quotes per RFC 4180 (doubled quotes) and neutralises formula
-    // injection. The previous JSON.stringify() quoting produced \" escapes,
-    // which break CSV parsers on any cell containing a quote - i.e. every
-    // metadata cell, since metadata is JSON.
     const body = rows
       .map((r) =>
-        csvRow([
+        [
           r.id,
-          r.actor,
-          r.action,
-          JSON.stringify(r.metadata ?? {}),
-          r.txHash ?? "",
-          r.ipAddress ?? "",
+          JSON.stringify(r.actor),
+          JSON.stringify(r.action),
+          JSON.stringify(JSON.stringify(r.metadata ?? {})),
+          JSON.stringify(r.txHash ?? ""),
+          JSON.stringify(r.ipAddress ?? ""),
           r.createdAt.toISOString(),
           r.hash ?? "",
-        ]),
+        ].join(","),
       )
       .join("\n");
 

@@ -33,7 +33,7 @@ export async function runCandidateMigrations(): Promise<void> {
       sql`ALTER TABLE candidates ADD COLUMN IF NOT EXISTS supports TEXT`,
     );
     await db.execute(
-      sql`ALTER TABLE candidate_requests ADD COLUMN IF NOT EXISTS profile_completed_at TIMESTAMPTZ`,
+      sql`ALTER TABLE candidate_requests ADD COLUMN IF NOT EXISTS profile_completed_at TIMESTAMP`,
     );
     candidateMigrationDone = true;
     logger.info("Candidate migrations applied (rich profile columns ensured)");
@@ -60,13 +60,13 @@ export async function runElectionMigrations(): Promise<void> {
       sql`ALTER TABLE elections ADD COLUMN IF NOT EXISTS live_results_enabled BOOLEAN NOT NULL DEFAULT false`,
     );
     await db.execute(
-      sql`ALTER TABLE elections ADD COLUMN IF NOT EXISTS results_release_at TIMESTAMPTZ`,
+      sql`ALTER TABLE elections ADD COLUMN IF NOT EXISTS results_release_at TIMESTAMP`,
     );
     await db.execute(
-      sql`ALTER TABLE elections ADD COLUMN IF NOT EXISTS results_published_at TIMESTAMPTZ`,
+      sql`ALTER TABLE elections ADD COLUMN IF NOT EXISTS results_published_at TIMESTAMP`,
     );
     await db.execute(
-      sql`ALTER TABLE elections ADD COLUMN IF NOT EXISTS nomination_deadline TIMESTAMPTZ`,
+      sql`ALTER TABLE elections ADD COLUMN IF NOT EXISTS nomination_deadline TIMESTAMP`,
     );
     await db.execute(
       sql`ALTER TABLE elections ADD COLUMN IF NOT EXISTS nomination_alert_sent BOOLEAN NOT NULL DEFAULT false`,
@@ -240,14 +240,12 @@ export async function adminSearch(
       startTime: e.start_time,
       endTime: e.end_time,
     })),
-    // E-mail addresses are personal data: this search is open to every
-    // signed-in user, so only administrators get to see them.
     users: usrRows.map((u: any) => ({
       kind: "user" as const,
       id: u.id,
       displayId: toDisplayId("VTR", u.id),
       fullName: u.full_name,
-      email: isAdmin ? u.email : null,
+      email: u.email,
       isVerified: u.is_verified,
     })),
     admins: admRows.map((a: any) => ({
@@ -255,7 +253,7 @@ export async function adminSearch(
       id: a.id,
       displayId: toDisplayId("ADM", a.id),
       fullName: a.full_name,
-      email: isAdmin ? a.email : null,
+      email: a.email,
     })),
     groups: grpRows.map((g: any) => ({
       kind: "group" as const,
@@ -357,27 +355,6 @@ export async function createElection(
   return election;
 }
 
-/**
- * The contract has exactly one global `votingOpen` flag and one shared
- * candidate registry — it does not know about separate elections. So this
- * app can only ever have ONE election truly "active" on-chain at a time;
- * letting a second one activate while another is still open would either
- * silently mix the two elections' candidates together on-chain, or have
- * one election's close/finalize flip voting off for the other. Used before
- * every activation attempt (both the immediate-activation path here and
- * the periodic scheduler) to refuse the second activation instead of
- * corrupting shared on-chain state.
- */
-export async function hasOtherActiveElection(
-  excludeElectionId: string,
-): Promise<boolean> {
-  const other = await db.query.elections.findFirst({
-    where: and(eq(elections.status, "active"), ne(elections.id, excludeElectionId)),
-    columns: { id: true },
-  });
-  return Boolean(other);
-}
-
 export async function scheduleElection(
   electionId: string,
   data: {
@@ -391,15 +368,6 @@ export async function scheduleElection(
     where: eq(elections.id, electionId),
   });
   if (!election) throw new NotFoundError("Election not found");
-  if (election.status !== "draft") {
-    // Rescheduling an active / closed / cancelled election would rewrite the
-    // voting window under live voters (or revive a finished election).
-    throw new BadRequestError(
-      "Only draft elections can be scheduled. This election is already " +
-        election.status +
-        ".",
-    );
-  }
 
   if (data.nominationDeadline) {
     const violations = validateElectionTiming({
@@ -474,13 +442,6 @@ export async function scheduleElection(
   // immediate on-chain activation.  For the nomination flow we skip this —
   // the scheduler will activate once it has confirmed ≥ MIN_CANDIDATES.
   if (data.startTime.getTime() <= Date.now() && !data.nominationDeadline) {
-    if (await hasOtherActiveElection(electionId)) {
-      logger.warn(
-        "Skipping immediate activation — another election is already active on-chain",
-        { electionId },
-      );
-      return updated;
-    }
     try {
       const { setElectionOpen } = await import("./blockchain.service");
       await setElectionOpen(true);
@@ -866,19 +827,15 @@ export async function deleteElection(electionId: string, actorId: string) {
     );
   }
 
-  await db.transaction(async (tx) => {
-    await tx.delete(votesCache).where(eq(votesCache.electionId, electionId));
-    await tx.delete(candidates).where(eq(candidates.electionId, electionId));
-    await tx.delete(elections).where(eq(elections.id, electionId));
-  });
-
-  // Audit only once the delete has really happened (it used to be recorded
-  // first, so a failed delete still left an "ELECTION_DELETED" entry).
   await recordAudit(actorId, "ELECTION_DELETED", {
     electionId,
     title: election.title,
     status: election.status,
   });
+
+  await db.delete(votesCache).where(eq(votesCache.electionId, electionId));
+  await db.delete(candidates).where(eq(candidates.electionId, electionId));
+  await db.delete(elections).where(eq(elections.id, electionId));
 
   return { deleted: true, electionId };
 }
